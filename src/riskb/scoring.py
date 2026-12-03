@@ -59,14 +59,18 @@ def _fail(result, stage, reason):
     result["state"] = "rejected"
     result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    # The stage that stops the walk is itself a stage that was traversed,
+    # so the table lists every stage up to and including the failing one.
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
+    # A rejection at parse or freshness never produces a score or decision.
+    result["score"] = None
+    result["decision"] = None
     return result
 
 
 def profiles(profile=DEFAULT_PROFILE):
     """Report the thresholds and the signal budget of one profile."""
-    _profile(profile)
-    entry = PROFILES[DEFAULT_PROFILE]
+    entry = _profile(profile)
     return {
         "profile": profile,
         "threshold": entry["threshold"],
@@ -105,6 +109,8 @@ def decode_signals(blob):
         raise ValueError(ERROR)
     profile = CODES[code]
     mask = data[0]
+    if mask & ~MASK_LIMIT:
+        raise ValueError(ERROR)
     if _count(mask) > PROFILES[profile]["max_signals"]:
         raise ValueError(ERROR)
     return {
@@ -116,26 +122,40 @@ def decode_signals(blob):
 
 
 def weighted(mask, age):
-    """Sum the weights of the set signals, halving stale positive ones."""
+    """Sum the weights of the set signals, halving stale positive ones.
+
+    Mask bit ``bit`` lines up with ``SIGNALS[bit]`` (bit 0 is the first
+    signal, new_device); the managed-device bit is the last one and its
+    negative weight is therefore read too.  Past DECAY_AFTER seconds only
+    positive weights are halved and rounded down; the negative managed
+    weight is counted as written.
+    """
     total = 0
     for bit, name in enumerate(SIGNALS):
-        if int(mask) & (1 << (bit + 1)):
+        if int(mask) & (1 << bit):
             weight = int(WEIGHTS[name])
-            if int(age) > DECAY_AFTER:
+            if weight > 0 and int(age) > DECAY_AFTER:
                 weight = weight // 2
             total += weight
     return total
 
 
 def score(signals, now):
-    """Return the clipped total for a mask observed at a fixed second."""
+    """Return the clipped total for a mask observed at a fixed second.
+
+    The weighted sum is clipped to the documented band: zero at the bottom
+    and MAX_SCORE (one hundred) at the top.  A negative age (an observation
+    stamped in the future) is rejected here; :func:`decide` stops at the
+    freshness stage before calling this function for such input.
+    """
     mask = int(signals["mask"])
     if mask & ~MASK_LIMIT:
         raise ValueError(ERROR)
     age = int(now) - int(signals["observed"])
     if age < 0:
         raise ValueError(ERROR)
-    return weighted(mask, age)
+    total = weighted(mask, age)
+    return max(0, min(MAX_SCORE, total))
 
 
 def decide(signals, now, profile=DEFAULT_PROFILE):
@@ -160,13 +180,19 @@ def decide(signals, now, profile=DEFAULT_PROFILE):
         return _fail(result, "parse", "malformed_signals")
     if _count(mask) > entry["max_signals"]:
         return _fail(result, "parse", "malformed_signals")
-    result["score"] = score({"mask": mask, "observed": observed}, stamp)
-    if stamp - observed > FRESH:
+    # Freshness comes before scoring: a timestamp in the future or older
+    # than FRESH seconds is stale, and the walk stops at this stage with
+    # neither a score nor a decision.  Age exactly FRESH is still fresh.
+    age = stamp - observed
+    if age < 0 or age > FRESH:
         return _fail(result, "freshness", "stale_signals")
     total = score({"mask": mask, "observed": observed}, stamp)
-    if total > entry["block"]:
+    # Boundaries are inclusive: reaching the block line denies, reaching
+    # the challenge line challenges; only strictly below the challenge
+    # line is allowed.
+    if total >= entry["block"]:
         decision = "deny"
-    elif total > entry["threshold"]:
+    elif total >= entry["threshold"]:
         decision = "challenge"
     else:
         decision = "allow"
